@@ -23,6 +23,11 @@ key) receives:
 
 **Fish Audio** or **Google** (Gemini), whichever you pick as the voice, receives the text of each reply to speak it, only if spoken replies are on. It uses your own key for that service (for Gemini, the Gemini key you added for the AI is used unless you save a separate one for the voice).
 
+**Groq** (macOS, only for Danish speech) receives the recording of each take you speak in Danish, to turn it into
+text with its Whisper model. This happens when Danish is picked under Speak in, or when Speak in is Automatic and
+Danish is your Mac's first language, because Apple offers no Danish model that runs on your Mac. It uses your own
+Groq key, kept in your Keychain. Wake word listening and every other language are never sent to Groq.
+
 **GitHub** is used to check for and download updates, and to download a skill when you ask Roamies to install one
 (the link you gave, or the page it found for it).
 
@@ -48,7 +53,8 @@ Each provider's own privacy policy applies to what is sent to it.
 ## Speech, microphone and screen
 
 - **macOS:** speech is turned into text on your Mac by Apple's on-device recognizer. On Macs where on-device
-  recognition isn't available, Apple's recognizer may use Apple's servers, under Apple's terms.
+  recognition isn't available, Apple's recognizer may use Apple's servers, under Apple's terms. Danish is the exception:
+  each Danish take is sent to **Groq** (see above) with your own key, and the panel says so when Danish is in use.
 - **Windows and Linux:** speech is turned into text on your computer (Parakeet).
 - The microphone is used only while you hold the talk keys (or, on Linux with Wayland, from your talk shortcut
   until you press it again or pause).
@@ -95,7 +101,7 @@ permission states, and your settings. Keys, tokens, email addresses, names, your
 first. Nothing is uploaded: it stays on your computer unless you choose to send it (for example by attaching it to a
 GitHub issue).
 
-Your Fish Audio key, your Gemini voice key and the keys for your connections are kept in the macOS Keychain, encrypted with DPAPI on Windows, or in your desktop's keyring
+Your Fish Audio key, your Gemini voice key, your Groq key (macOS) and the keys for your connections are kept in the macOS Keychain, encrypted with DPAPI on Windows, or in your desktop's keyring
 (through the Secret Service) on Linux.
 
 You can see what Roamies remembers on the panel's **Memory** page, and remove it with **Forget** or

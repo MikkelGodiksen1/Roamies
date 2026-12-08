@@ -326,6 +326,172 @@ final class LegacyRecognizer: Recognizer {
     func cancel() { task?.cancel(); task = nil }
 }
 
+// The user's own Groq key ({"cmd":"groq_key"}). Never logged or sent anywhere but Groq.
+struct GroqError: LocalizedError {
+    let code: String, detail: String
+    var errorDescription: String? { detail }
+}
+
+enum Groq {
+    static var key: String?
+    static var url = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions")!
+
+    /// Each way a request can fail gets its own error code, so the app can say which (no net, busy, Groq down, slow).
+    static func errorCode(status: Int, urlError: Int?) -> String {
+        if let e = urlError {
+            if e == NSURLErrorTimedOut { return "groq_timeout" }
+            if [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+                NSURLErrorDNSLookupFailed, NSURLErrorInternationalRoamingOff, NSURLErrorDataNotAllowed].contains(e) { return "groq_offline" }
+            return "groq_failed"
+        }
+        if status == 401 || status == 403 { return "groq_key_invalid" }
+        if status == 429 { return "groq_rate_limited" }
+        if status >= 500 { return "groq_server" }
+        return "groq_failed"
+    }
+
+    /// Whether takes in this speech language go to Groq: Danish, which Apple won't install (#227), chosen or automatic.
+    static func wanted(_ lang: String, preferred: [String]) -> Bool {
+        let id = lang == "auto" ? preferred.first ?? "" : lang
+        return speechKey(id).split(separator: "_").first == "da"
+    }
+
+    // Whisper invents these on silence or noise (subtitle credits, outros), as in glasses-relay/stt.ts.
+    private static let hallucinations: [NSRegularExpression] = [
+        #"^\s*(danske\s+)?(under)?tekster\s+(af|ved)\b[^.!?]*[.!?]?\s*$"#,
+        #"^\s*tak\s+fordi\s+(du|i)\s+(så|lyttede|kiggede)\s+med\b[^.!?]*[.!?]?\s*$"#,
+        #"^\s*(subtitles|captions)\s+by\b[^.!?]*[.!?]?\s*$"#,
+        #"^\s*thanks?\s+(you\s+)?for\s+watching\b[^.!?]*[.!?]?\s*$"#,
+    ].map { try! NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    static func isHallucination(_ text: String) -> Bool {
+        hallucinations.contains { $0.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
+    }
+
+    /// 16 kHz mono s16le with enough speech in it: 20 ms frames at RMS 300 (about -40 dBFS) or more, adding up to 250 ms.
+    static func hasSpeech(_ pcm: [Int16], speechRms: Double = 300, minMs: Int = 250) -> Bool {
+        let frame = 320
+        var loud = 0, off = 0
+        while off + frame <= pcm.count {
+            var sum = 0.0
+            for i in off ..< off + frame { let v = Double(pcm[i]); sum += v * v }
+            if (sum / Double(frame)).squareRoot() >= speechRms { loud += 1 }
+            off += frame
+        }
+        return loud * 20 >= minMs
+    }
+
+    static func wav(_ pcm: [Int16], sampleRate: UInt32 = 16000) -> Data {
+        var d = Data()
+        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        let dataLen = UInt32(pcm.count * 2)
+        d.append(contentsOf: Array("RIFF".utf8)); u32(36 + dataLen); d.append(contentsOf: Array("WAVE".utf8))
+        d.append(contentsOf: Array("fmt ".utf8)); u32(16); u16(1); u16(1); u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16)
+        d.append(contentsOf: Array("data".utf8)); u32(dataLen)
+        pcm.forEach { u16(UInt16(bitPattern: $0)) }
+        return d
+    }
+
+    static func multipart(_ wav: Data, language: String, boundary: String) -> Data {
+        var body = Data()
+        func field(_ name: String, _ value: String) {
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
+        }
+        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8))
+        body.append(wav)
+        body.append(Data("\r\n".utf8))
+        field("model", "whisper-large-v3")
+        field("language", language)
+        field("response_format", "json")
+        body.append(Data("--\(boundary)--\r\n".utf8))
+        return body
+    }
+}
+
+// Danish: the take is recorded (16 kHz mono) and sent to Groq's Whisper when it ends. No words until then.
+final class GroqRecognizer: Recognizer {
+    static let timeout = 20.0
+    private static let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+    private let cb: RecognizerCallbacks, key: String, language: String
+    private let lock = NSLock()
+    private var pcm: [Int16] = [], converter: AVAudioConverter?, done = false
+    private var task: URLSessionDataTask?
+
+    init(_ cb: RecognizerCallbacks, key: String, language: String = "da") {
+        self.cb = cb; self.key = key; self.language = language
+    }
+
+    // Runs on the audio thread.
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        guard !done, buffer.frameLength > 0 else { return }
+        if converter == nil || converter?.inputFormat != buffer.format {
+            converter = AVAudioConverter(from: buffer.format, to: Self.target)
+            converter?.downmix = true
+        }
+        guard let c = converter else { return }
+        let cap = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: Self.target, frameCapacity: cap) else { return }
+        var fed = false, err: NSError?
+        c.convert(to: out, error: &err) { _, status in
+            if fed { status.pointee = .noDataNow; return nil }
+            fed = true; status.pointee = .haveData; return buffer
+        }
+        guard err == nil, let p = out.int16ChannelData?[0] else { return }
+        pcm.append(contentsOf: UnsafeBufferPointer(start: p, count: Int(out.frameLength)))
+    }
+
+    func end() {
+        lock.lock()
+        guard !done else { lock.unlock(); return }
+        done = true
+        let audio = pcm
+        lock.unlock()
+        let cb = cb
+        guard Groq.hasSpeech(audio) else {
+            log("groq: no speech in \(String(format: "%.1f", Double(audio.count) / 16000)) s, not sent")
+            DispatchQueue.main.async { cb.onDone() }
+            return
+        }
+        let boundary = "roamies-\(UUID().uuidString)"
+        var req = URLRequest(url: Groq.url, timeoutInterval: Self.timeout)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Groq.multipart(Groq.wav(audio), language: language, boundary: boundary)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = Self.timeout; cfg.timeoutIntervalForResource = Self.timeout
+        let started = uptime()
+        let t = URLSession(configuration: cfg).dataTask(with: req) { [weak self] data, resp, error in
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            var text = "", failure: GroqError?
+            if let error {
+                failure = GroqError(code: Groq.errorCode(status: 0, urlError: (error as NSError).domain == NSURLErrorDomain ? (error as NSError).code : -1), detail: error.localizedDescription)
+            } else if status == 200, let data, let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if Groq.isHallucination(text) { log("groq: dropped a Whisper filler line"); text = "" }
+            } else {
+                let body = data.flatMap { String(data: $0, encoding: .utf8) }.map { String($0.prefix(200)) } ?? ""
+                failure = GroqError(code: Groq.errorCode(status: status, urlError: nil), detail: "Groq HTTP \(status): \(body)")
+            }
+            log("groq: \(failure.map { "failed (\($0.code))" } ?? "\(text.count) chars") in \(String(format: "%.1f", uptime() - started)) s")
+            DispatchQueue.main.async {
+                guard let self, self.task != nil else { return } // cancelled
+                self.task = nil
+                if let failure { cb.onError(failure); return }
+                if !text.isEmpty { cb.onText(text) }
+                cb.onDone()
+            }
+        }
+        DispatchQueue.main.async { self.task = t; t.resume() }
+    }
+
+    func cancel() {
+        lock.lock(); done = true; pcm = []; lock.unlock()
+        DispatchQueue.main.async { self.task?.cancel(); self.task = nil }
+    }
+}
+
 // Mutes the default output while you talk so music or videos don't drown you out (or end up in the
 // transcript), then puts it back. Only ever un-mutes what it muted itself.
 enum OutputMute {
@@ -647,13 +813,23 @@ final class Voice {
     /// Which recogniser a take uses. Wake listening always takes the automatic choice, as before. An explicit speech
     /// language goes to SpeechAnalyzer when it has it, else to SFSpeechRecognizer with that exact locale. The automatic
     /// choice has a nil locale, which keeps each recogniser's own default.
-    func takeEngine() -> (analyzer: Bool, locale: Locale?) {
-        let automatic = (analyzer: useAnalyzer, locale: nil as Locale?)
-        guard phase != .wake, speechLang != "auto" else { return automatic }
-        if langOnAnalyzer == true { return (true, Locale(identifier: speechLang)) }
-        if langOnAnalyzer == false, let loc = legacyLocale(for: speechLang) { return (false, loc) }
+    /// Danish (chosen, or automatic on a Mac whose first language is Danish) goes to Groq instead; wake listening never does.
+    func takeEngine() -> (analyzer: Bool, locale: Locale?, groq: Bool) {
+        let automatic = (analyzer: useAnalyzer, locale: nil as Locale?, groq: false)
+        guard phase != .wake else { return automatic }
+        if groqLang { return (false, nil, true) }
+        guard speechLang != "auto" else { return automatic }
+        if langOnAnalyzer == true { return (true, Locale(identifier: speechLang), false) }
+        if langOnAnalyzer == false, let loc = legacyLocale(for: speechLang) { return (false, loc, false) }
         return automatic
     }
+    private var groqLang: Bool { Groq.wanted(speechLang, preferred: Locale.preferredLanguages) }
+    // This take records for Groq: no words come back until it ends, so hands-free ends on the mic level.
+    private var groqTake = false
+    // Seconds loud enough to be speech in this take: a click or a cough alone mustn't end a Groq take.
+    private var takeLoud = 0.0, takeLevelAt = 0.0, takeVoiceAt = 0.0
+    // The take's noise floor (boosted level): drops at once, creeps up slowly, so steady room sound isn't speech.
+    private var takeFloor = 1.0
 
     /// {"cmd":"lang"}: sets the speech language ("auto" or "" = the Mac's own languages) and tells the app which engine has it.
     func setSpeechLang(_ id: String) {
@@ -661,7 +837,7 @@ final class Voice {
         speechLang = trimmed.isEmpty ? "auto" : trimmed
         langOnAnalyzer = nil
         let asked = speechLang
-        guard asked != "auto" else { return resolveLang() }
+        guard asked != "auto", !groqLang else { return resolveLang() }
         if #available(macOS 26, *), SpeechTranscriber.isAvailable {
             let want = Locale(identifier: asked)
             Task {
@@ -679,12 +855,17 @@ final class Voice {
         }
     }
 
+    /// The Groq key came or went: tell the app again, when Danish is in use.
+    func langChanged() { if groqLang { resolveLang() } }
+
     // Logs and tells the app which engine the current speech language uses, and whether that engine sends audio to Apple.
     private func resolveLang() {
         let id = speechLang
         var engine = "none"
         var locale: Locale?
-        if id == "auto" {
+        if groqLang {
+            engine = "groq"
+        } else if id == "auto" {
             engine = useAnalyzer ? "analyzer" : "sfspeech"
         } else if langOnAnalyzer == true {
             engine = "analyzer"
@@ -694,13 +875,13 @@ final class Voice {
         } else {
             log("speech language \(id) isn't offered by either recogniser; using automatic")
         }
-        var online = false
+        var online = engine == "groq"
         if engine == "sfspeech" {
             let rec = SFSpeechRecognizer(locale: locale ?? legacySpeechLocale() ?? Locale(identifier: "en-US"))
             online = rec?.supportsOnDeviceRecognition != true
         }
         log("speech language \(id): \(engine)")
-        emit(["type": "lang", "id": id, "engine": engine, "online": online])
+        emit(["type": "lang", "id": id, "engine": engine, "online": online, "groqKey": Groq.key != nil])
     }
 
     init() {
@@ -738,6 +919,9 @@ final class Voice {
     private static let pauseEnds = 1.5
     private static let wordsEnd = 2.5 // hands-free: no new words for this long ends it, even with background sound
     private static let maxSession = 60.0
+    private static let groqSpeech = 0.3 // hands-free Groq take: this much speech before a pause can end it
+    /// A Groq take's speech: loud enough, and clearly above the room's own sound.
+    static func isSpeech(_ level: Double, floor: Double) -> Bool { level > max(0.2, floor + 0.15) }
     private static let wakeRecycle = 30.0 // a fresh wake recogniser this often, so memory stays bounded
     private static let wakePause = 1.2 // words stopped this long without the phrase: start fresh for the next thing said
     private static let wakeCooldown = 2.0
@@ -825,6 +1009,13 @@ final class Voice {
         case .handsFree:
             // Pressing again switches to push-to-talk; letting go then sends.
             if chord && !prevChord && !blocked { phase = .holding; releasedAt = nil; return }
+            if groqTake {
+                let spoke = takeLoud >= Self.groqSpeech
+                if spoke && now - takeVoiceAt > Self.pauseEnds { end("pause"); finish() }
+                else if !spoke && now - listenAt > nothingWait { end("nothing heard"); cancel() }
+                else if now - listenAt > Self.maxSession { end("max length"); finish() }
+                return
+            }
             let quiet = now - max(heardAt, voiceAt)
             // Steady sound in the room (a fan, music) keeps the level up, so words that stopped coming end it too.
             if !best.isEmpty && (quiet > Self.pauseEnds || now - heardAt > Self.wordsEnd) { end(quiet > Self.pauseEnds ? "pause" : "no new words"); finish() }
@@ -858,14 +1049,18 @@ final class Voice {
     }
 
     // Whether the recogniser needs Speech Recognition permission: a take's (its speech language decides), or the wake word's.
-    private func needsSpeechPermission(wake: Bool = false) -> Bool { wake ? !useAnalyzer : !takeEngine().analyzer }
+    private func needsSpeechPermission(wake: Bool = false) -> Bool {
+        if wake { return !useAnalyzer }
+        let e = takeEngine()
+        return !e.groq && !e.analyzer
+    }
 
     private func authorized(wake: Bool = false) -> Bool {
         LiveTest.url != nil || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && (!needsSpeechPermission(wake: wake) || SFSpeechRecognizer.authorizationStatus() == .authorized)
     }
 
     private func showListening(_ mode: String, _ now: Double) {
-        listenAt = now; heardAt = now; voiceAt = now
+        listenAt = now; heardAt = now; voiceAt = now; takeLoud = 0; takeVoiceAt = now; takeFloor = 1
         if !dryRun && rec == nil {
             ensureAuthorized { [weak self] in
                 guard let self, self.phase == .holding || self.phase == .handsFree, self.rec == nil else { return }
@@ -895,7 +1090,13 @@ final class Voice {
             guard let self, self.phase == .finishing, self.rec === r else { return }
             self.stopAudio()
             r.end()
-            let t = Timer(timeInterval: 2.5, repeats: false) { [weak self] _ in self?.endedVia = "cap"; self?.finalize() }
+            // Groq answers only once the take is sent: wait out its own 20 s timeout, which reports the failure.
+            let t = Timer(timeInterval: self.groqTake ? GroqRecognizer.timeout + 1.5 : 2.5, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.endedVia = "cap"
+                if self.groqTake && self.best.isEmpty { self.reportEmpty = false; emit(["type": "error", "code": "groq_timeout", "message": "no answer from Groq"]) }
+                self.finalize()
+            }
             RunLoop.main.add(t, forMode: .common)
             self.finishTimer = t
         }
@@ -958,6 +1159,7 @@ final class Voice {
         if phase == .wake { stopWake() }
         guard phase == .idle else { return }
         arm(uptime())
+        guard phase == .armed else { return } // couldn't start (a missing Groq key)
         nothingWait = min(15, max(3, wait ?? 8))
         phase = .handsFree
         blocked = true // the snap shortcut's keys may still be held: don't read them as a tap
@@ -1099,6 +1301,13 @@ final class Voice {
             onError: { [weak self] err in guard let self, self.rec === mine else { return }; self.onError(err) }
         )
         let engine = takeEngine()
+        groqTake = phase != .wake && engine.groq
+        if engine.groq {
+            guard let key = Groq.key else { return nil }
+            log("speech: groq da")
+            mine = GroqRecognizer(cb, key: key)
+            return mine
+        }
         if phase != .wake { // one line per take, not per wake window
             let shown = engine.locale?.identifier ?? (engine.analyzer ? "auto" : legacySpeechLocale()?.identifier ?? "auto")
             log("speech: \(engine.analyzer ? "analyzer" : "sfspeech") \(shown)")
@@ -1110,6 +1319,11 @@ final class Voice {
     /// device: a particular mic instead of the default one (wake listening, when the default is Bluetooth).
     private func startAudio(device: AudioDeviceID? = nil) {
         failed = false
+        if phase != .wake, takeEngine().groq, Groq.key == nil {
+            log("speech: Danish needs a Groq key, none set")
+            emit(["type": "error", "code": "groq_key_missing"])
+            return cancel()
+        }
         // The wake word's open mic, on the mic this session wants: just a fresh recogniser on it.
         if let eng = engine, eng.isRunning, engineDevice == device, LiveTest.url == nil, let r = makeRecognizer() {
             rec = r; feed.set(r)
@@ -1132,7 +1346,9 @@ final class Voice {
             feed.append(buffer)
             // Level and pause detection use the mic's own level, so boosted room noise can't hold a session open.
             let level = min(1, max(0, (Double(20 * log10(max(rms, 1e-7))) + 55) / 40))
-            DispatchQueue.main.async { self?.onLevel(level) }
+            // A Groq take has no words to go by, so it hears speech in what is sent: the boosted level (a quiet mic).
+            let boosted = min(1, max(0, (Double(20 * log10(max(rms * gain.gain, 1e-7))) + 55) / 40))
+            DispatchQueue.main.async { self?.onLevel(level, boosted: boosted) }
         }
         if LiveTest.url != nil { feed.set(r); rec = r; LiveTest.sink = ingest; return }
 
@@ -1210,9 +1426,15 @@ final class Voice {
         engine = nil
     }
 
-    private func onLevel(_ v: Double) {
+    private func onLevel(_ v: Double, boosted: Double? = nil) {
         let now = uptime()
         if phase == .wake { if v > 0.2 { wakeLoud += min(0.2, now - wakeLevelAt) }; wakeLevelAt = now }
+        if groqTake && (phase == .holding || phase == .handsFree) {
+            let b = boosted ?? v
+            takeFloor = min(b, takeFloor + 0.1 * min(0.2, now - takeLevelAt))
+            if Self.isSpeech(b, floor: takeFloor) { takeLoud += min(0.2, now - takeLevelAt); takeVoiceAt = now }
+            takeLevelAt = now
+        }
         if v > 0.2 { voiceAt = now }
         if phase == .holding || phase == .handsFree { wave.setLevel(v) }
         guard phase == .holding || phase == .handsFree, now - levelAt >= 0.05 else { return }
@@ -1241,6 +1463,13 @@ final class Voice {
             return
         }
         log("recognition: \(msg)")
+        if let g = error as? GroqError {
+            failed = true
+            reportEmpty = false // the failure is what's said, not "nothing heard"
+            emit(["type": "error", "code": g.code, "message": msg])
+            if phase == .finishing { finalize() } else { end("groq error"); finish() }
+            return
+        }
         if !benign && best.isEmpty {
             failed = true
             let code = msg.localizedCaseInsensitiveContains("dictation") || msg.localizedCaseInsensitiveContains("siri") ? "dictation_off" : "recognition"
@@ -1406,6 +1635,60 @@ if args.contains("--test-locales") {
     check(["ar_SA"], false, ["ar_SA"])
     check([], false, ["en_US"])
     exit(bad == 0 ? 0 : 1)
+}
+// --test-groq: which speech languages go to Groq, how its failures are named, the WAV it sends and the filler filter.
+if args.contains("--test-groq") {
+    var bad = 0
+    func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
+    check("Danish chosen goes to Groq", Groq.wanted("da-DK", preferred: ["en-US"]))
+    check("automatic on a Danish Mac goes to Groq", Groq.wanted("auto", preferred: ["da-DK", "en-US"]))
+    check("automatic on a Danish Mac without a region too", Groq.wanted("auto", preferred: ["da"]))
+    check("automatic with Danish second stays on the Mac", !Groq.wanted("auto", preferred: ["en-US", "da-DK"]))
+    check("another language stays on the Mac", !Groq.wanted("de-DE", preferred: ["da-DK"]))
+    check("no internet", Groq.errorCode(status: 0, urlError: NSURLErrorNotConnectedToInternet) == "groq_offline")
+    check("host not found", Groq.errorCode(status: 0, urlError: NSURLErrorCannotFindHost) == "groq_offline")
+    check("20 s timeout", Groq.errorCode(status: 0, urlError: NSURLErrorTimedOut) == "groq_timeout")
+    check("429", Groq.errorCode(status: 429, urlError: nil) == "groq_rate_limited")
+    check("500", Groq.errorCode(status: 500, urlError: nil) == "groq_server")
+    check("503", Groq.errorCode(status: 503, urlError: nil) == "groq_server")
+    check("401 is a bad key", Groq.errorCode(status: 401, urlError: nil) == "groq_key_invalid")
+    check("400 is a plain failure", Groq.errorCode(status: 400, urlError: nil) == "groq_failed")
+    let w = Groq.wav([Int16](repeating: 1000, count: 16000))
+    func u32(_ o: Int) -> UInt32 { w.subdata(in: o ..< o + 4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } }
+    func u16(_ o: Int) -> UInt16 { w.subdata(in: o ..< o + 2).withUnsafeBytes { $0.loadUnaligned(as: UInt16.self) } }
+    check("WAV: 44-byte header + 1 s of 16 kHz s16le", w.count == 44 + 32000 && String(decoding: w.prefix(4), as: UTF8.self) == "RIFF")
+    check("WAV: PCM mono 16 kHz 16-bit", u16(20) == 1 && u16(22) == 1 && u32(24) == 16000 && u32(28) == 32000 && u16(34) == 16 && u32(40) == 32000)
+    check("silence isn't sent", !Groq.hasSpeech([Int16](repeating: 20, count: 32000)))
+    check("speech is", Groq.hasSpeech([Int16](repeating: 3000, count: 16000)))
+    check("a click isn't speech", !Groq.hasSpeech([Int16](repeating: 3000, count: 1600) + [Int16](repeating: 0, count: 30000)))
+    check("subtitle credits dropped", Groq.isHallucination("Undertekster af Nicolai Winther"))
+    check("danske tekster dropped", Groq.isHallucination("Danske tekster ved Lasse."))
+    check("outro dropped", Groq.isHallucination("Tak fordi du så med!"))
+    check("real words kept", !Groq.isHallucination("Åbn Safari og find vejret i morgen"))
+    // Regression: a quiet mic boosted 10x lifts room sound over the fixed threshold, and hands-free never ended.
+    check("steady boosted room sound isn't speech", !Voice.isSpeech(0.38, floor: 0.37))
+    check("speech over that room sound is", Voice.isSpeech(0.7, floor: 0.37))
+    check("speech in a quiet room is", Voice.isSpeech(0.45, floor: 0.05))
+    check("faint sound in a quiet room isn't", !Voice.isSpeech(0.15, floor: 0.0))
+    exit(bad == 0 ? 0 : 1)
+}
+// --transcribe <wav>: a recording through GroqRecognizer, as a take would send it. The key is read from stdin (one
+// line), never from the arguments. Prints only what Groq heard, or the error code. --groq-url points it elsewhere.
+if let i = args.firstIndex(of: "--transcribe"), i + 1 < args.count {
+    let url = URL(fileURLWithPath: args[i + 1])
+    if let j = args.firstIndex(of: "--groq-url"), j + 1 < args.count, let u = URL(string: args[j + 1]) { Groq.url = u }
+    guard let key = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { log("transcribe: no key on stdin"); exit(2) }
+    guard let file = try? AVAudioFile(forReading: url) else { log("transcribe: can't read \(url.path)"); exit(2) }
+    var heard = ""
+    let r = GroqRecognizer(RecognizerCallbacks(
+        onText: { heard = $0 },
+        onDone: { print(heard); exit(0) },
+        onError: { e in print("error: \((e as? GroqError)?.code ?? "?"): \(e.localizedDescription)"); exit(1) }
+    ), key: key)
+    while let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096), (try? file.read(into: buf)) != nil, buf.frameLength > 0 { r.append(buf) }
+    r.end()
+    DispatchQueue.main.asyncAfter(deadline: .now() + GroqRecognizer.timeout + 5) { print("error: no answer"); exit(1) }
+    dispatchMain()
 }
 if args.contains("--test-chord") {
     var bad = 0
@@ -1586,6 +1869,10 @@ Thread.detachNewThread {
         case "mute": if let on = msg["on"] as? Bool { DispatchQueue.main.async { OutputMute.enabled = on; if !on { OutputMute.end() } } }
         // The speech language for takes: a locale id such as "ar-SA", or "auto" / "" for the Mac's own languages.
         case "lang": let id = msg["id"] as? String ?? ""; DispatchQueue.main.async { voice.setSpeechLang(id) }
+        // The user's Groq key for Danish speech ("" clears it). Only whether one is set is logged.
+        case "groq_key":
+            let k = (msg["key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async { Groq.key = k.isEmpty ? nil : k; log("groq key: \(k.isEmpty ? "none" : "set")"); voice.langChanged() }
         // The panel's mic picker: the list, and a pick (a UID from it; none or "" is automatic).
         case "mics": DispatchQueue.main.async { emit(InputDevice.list()) }
         case "mic":

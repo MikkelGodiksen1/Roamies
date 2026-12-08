@@ -68,6 +68,7 @@ import { deleteSkill, listSkills, readSkill, saveSkill, skillIndex } from './ski
 import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
 import { lookLine, lookSeen } from './looknote.mjs';
 import { leanTools } from './lean.mjs';
+import { SPEECH_LANGS, GROQ_SECRET, langInfoFrom, isGroqError, groqMessage } from './speechlang.mjs';
 import { createUsageLog } from './usage.mjs';
 import { z } from 'zod';
 
@@ -2398,7 +2399,8 @@ function panelState() {
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
     studio: tts().local ? studioState() : null,
     voice: VOICE_OK ? {
-      on: !!config.voice, lang: speechLangId(), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, liveVoice: !!config.liveVoice, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
+      on: !!config.voice, lang: speechLangId(), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null,
+      langEngine: langInfo && langInfo.id === speechLangId() ? langInfo.engine : null, groqKey: !!groqKey, groqIssue: groqIssue?.code ?? null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, liveVoice: !!config.liveVoice, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
       // The mic picker: what the voice helper lists, the pick ('' is automatic) and the mic automatic uses now.
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
@@ -2413,15 +2415,23 @@ function panelState() {
 }
 
 
-// The languages talking can be recognised in (macOS). 'auto' follows the Mac's own language list.
-const SPEECH_LANGS = ['auto', 'en-US', 'ar-SA', 'he-IL', 'es-ES', 'fr-FR', 'de-DE', 'it-IT', 'pt-BR', 'ja-JP', 'ko-KR', 'zh-CN', 'hi-IN'];
+// The languages talking can be recognised in (macOS) are SPEECH_LANGS (speechlang.mjs).
 const speechLangId = () => (SPEECH_LANGS.includes(config.speechLang) ? config.speechLang : 'auto');
-let langInfo = null; // what the voice helper settled on for it: { id, engine, online }
+let langInfo = null; // what the voice helper settled on for it: { id, engine, online, groqKey }
+// Danish speech goes to Groq with the user's own key (Keychain). It only ever travels to the voice helper, never to a log.
+let groqKey = '', groqIssue = null; // groqIssue: the last Groq failure { code, at }, shown on the Listening page
 const voiceConfig = () => {
-  send({ type: 'voice_config', enabled: VOICE_OK && config.voice && voiceReady(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
+  send({ type: 'voice_config', enabled: VOICE_OK && config.voice && voiceReady(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', groqKey: MAC ? groqKey : '', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
   send({ type: 'pill', on: notchMode() === 'off' });
 };
+
+if (MAC) retryLoad(async () => {
+  const k = (await secrets.get(GROQ_SECRET)) || ''; // throws while the keychain can't be read, and is tried again later
+  if (k === groqKey) return;
+  groqKey = k; logLine('groq_key', { saved: !!k });
+  voiceConfig(); panel();
+}, { onError: (e) => console.error('groq key', e.message) });
 
 // Progress goes to the setup guide often and to the tray menu now and then.
 let modelShownAt = 0, modelMenuAt = 0;
@@ -2474,6 +2484,7 @@ function onVoice(m) {
     // Key release to the words arriving (mic tail and the recogniser finishing), to see what that step costs.
     if (typeof m.ms === 'number') logLine('voice_final', { ms: m.ms, via: String(m.via ?? ''), chars: m.text.trim().length });
     live.heard = true; live.waiting = false;
+    if (groqIssue) { groqIssue = null; panel(); }
     if (!live.on && wantsLive(m.text)) startLive('asked');
     else if (live.on && saysGoodbye(m.text)) live.ending = true;
     onSpoken(m.text.trim(), m.area);
@@ -2481,7 +2492,15 @@ function onVoice(m) {
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
   else if (m.type === 'voice_ready') micPick();
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
-  else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
+  else if (m.type === 'voice_lang') { langInfo = langInfoFrom(m); logLine('speech_lang', langInfo); panel(); }
+  else if (m.type === 'voice_error' && isGroqError(m.code)) {
+    // Danish through Groq failed: say which way, never a quiet switch to English.
+    groqIssue = { code: m.code, at: Date.now() };
+    logLine('groq_error', { code: m.code, message: redact(String(m.message ?? '')).slice(0, 300) });
+    if (live.on) endLive('quiet');
+    say(groqMessage(m.code), 'concerned');
+    panel();
+  }
   else if (m.type === 'voice_error') {
     if (m.code === 'nothing_heard' && snap) { snap.waitingVoice = false; return; }
     if (m.code === 'nothing_heard' && live.on) { endLive('quiet'); return; } // the conversation just ran out: no telling-off

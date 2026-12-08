@@ -28,6 +28,22 @@ pub(crate) fn last_voice_exit() -> Value {
     VOICE_EXIT.lock().ok().and_then(|e| e.clone()).map(|(how, times)| json!({ "last": how, "times": times })).unwrap_or(Value::Null)
 }
 
+// The user's Groq key for Danish speech (macOS helper), kept so a restarted helper gets it again. Never logged.
+static GROQ_KEY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// A new Groq key ("" clears it): remembered and passed to the running helper.
+pub(crate) fn set_groq_key(app: &AppHandle, key: &str) {
+    let changed = {
+        let mut k = GROQ_KEY.lock().unwrap();
+        let changed = *k != key;
+        *k = key.to_owned();
+        changed
+    };
+    if changed {
+        to_voice(app, &json!({ "cmd": "groq_key", "key": key }));
+    }
+}
+
 pub(crate) fn voice_binary() -> Option<PathBuf> {
     helper_binary("roamies-voice")
 }
@@ -67,6 +83,10 @@ pub(crate) fn start_voice(app: &AppHandle) {
     let stdout = child.stdout.take().expect("piped stdout");
     let pid = child.id();
     *state.0.lock().unwrap() = Some(child);
+    let key = GROQ_KEY.lock().unwrap().clone();
+    if !key.is_empty() {
+        to_voice(app, &json!({ "cmd": "groq_key", "key": key }));
+    }
     let app = app.clone();
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
