@@ -399,7 +399,8 @@ fn buddy(app: AppHandle, window: WebviewWindow, msg: Value) -> bool {
 
 /// Voice helper news about the natively drawn sidekick, for the page that owns it.
 fn to_sidekick_buddy(app: &AppHandle, msg: &Value) {
-    if msg.get("state").and_then(Value::as_str) != Some("shown") {
+    // ⌘ freezing it (buddy.swift) leaves it drawn natively.
+    if !matches!(msg.get("state").and_then(Value::as_str), Some("shown" | "freeze")) {
         BUDDY_ON.store(false, Ordering::Relaxed);
     }
     let js = format!("window.__roamieBuddy&&__roamieBuddy({msg})");

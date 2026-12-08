@@ -254,6 +254,11 @@
       return fol.reach > 0.15 || onIt || typing || R.panelHit?.(p[0], p[1]);
     };
     const env0 = { mouse: {}, dt: 0 };
+    // ⌘ held alone (the voice helper says): it stands still so the cursor can reach its bubble; let go, it stays until
+    // the cursor has left the bubble and the body. cmd: ⌘ is down now. Never touches a pin.
+    const frz = { on: false, cmd: false };
+    const freezeNext = (on, cmd, over) => cmd || (on && over);
+    const holdDrive = () => { m.vx = m.vy = 0; m.tx = m.x; m.ty = m.y; m.mode = 'rest'; m.rest = 1; };
     // From the tip to the body point: the cursor form's arrow tip sits up and left of it. The same offset in every form,
     // so the body doesn't jump when it turns into the cursor while held.
     const tipOff = () => k.tip ?? [0, 0];
@@ -315,6 +320,7 @@
     // until the helper says it's drawing, the page keeps drawing too, so there's never a gap.
     const nat = { on: false, ask: 0, askAt: 0, ok: 0, back: 0, n: 0 };
     const onBuddy = (e) => {
+      if (e.state === 'freeze') { frz.cmd = !!e.on; return; }
       if (e.state === 'shown' && nat.ask && e.id === nat.ask) { nat.on = true; nat.ask = 0; m.native = true; }
       else if (e.state === 'gone') { nat.on = false; nat.ask = 0; m.native = false; nat.back = now + 5; }
       // Hidden without being asked (the page always lets go first when it asks): draw it here again.
@@ -331,7 +337,7 @@
         if (nat.on || nat.ask) { B.hide(); nat.on = false; nat.ask = 0; m.native = false; }
         return;
       }
-      if (nat.on) return;
+      if (nat.on || frz.on) return;
       if (nat.ask) {
         // No word back: draw it here, and leave the helper alone for a while.
         if (now - nat.askAt > 0.8) { B.hide(); nat.ask = 0; nat.back = now + 10; }
@@ -1284,13 +1290,17 @@
             const [x, y] = pickSpot(presence.cursor?.[0], presence.cursor?.[1], m.x, m.y);
             setStation(x, y); m.goTo(x, y); station.moving = true; station.flee = 0;
           }
+          const fx = env.mouse?.x, fy = env.mouse?.y, fp = k.R * 0.5;
+          const overIt = fx != null && (Math.hypot(fx - m.x, fy - m.y) < m.radius * 1.3 || (!!b && !b.closing && fx > b.x.x - fp && fx < b.x.x + b.w.x + fp && fy > b.y.x - fp && fy < b.y.x + b.h.x + fp));
+          frz.on = !pinSpot && !pen.held && freezeNext(frz.on, frz.cmd, overIt);
           // Popped up beside the cursor: it goes where the cursor goes (until it's dragged somewhere).
           if (pen.held) { fol.on = false; m.drive = held ? null : penDrive; station.flee = 0; }
+          else if (frz.on && !held) { fol.on = false; m.drive = holdDrive; station.flee = 0; }
           else if (!held && !pinSpot && station.byCursor && presence.ptr) { follow(env, dt); station.flee = 0; }
           else { fol.on = false; m.drive = null; }
           nativeStep(dt, self);
           // While drawing, stay put: the user's cursor is supposed to come over here.
-          if (!pinSpot && !held && env.mouse && !pen.held && !station.byCursor) {
+          if (!pinSpot && !held && env.mouse && !pen.held && !station.byCursor && !frz.on) {
             const cx = env.mouse.x, cy = env.mouse.y, dBody = Math.hypot(cx - m.x, cy - m.y);
             // Pointing right at it or its bubble means "I want this"; hovering around it means "you're in my way".
             const onIt = dBody < m.radius * 1.1 || (b && hitBubble(b, cx, cy));

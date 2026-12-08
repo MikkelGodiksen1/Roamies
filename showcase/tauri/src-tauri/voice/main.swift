@@ -945,6 +945,12 @@ final class Voice {
     let ink = Ink()
     let wave = Wave()
     let buddy = Buddy()
+    // ⌘ alone (no other modifier, no key): the sidekick stands still so the cursor can reach its bubble (buddy.swift).
+    // Keys already reading down when ⌘ went down don't count (macOS can report one held that isn't; see isShortcut).
+    private var prevCmd = false, prevCmdOnly = false, heldAtCmd = Set<CGKeyCode>()
+    static func cmdAlone(_ f: CGEventFlags, heldAtCmd: Set<CGKeyCode>, keys: Set<CGKeyCode>) -> Bool {
+        f == .maskCommand && !isShortcut(extra: false, heldAtArm: heldAtCmd, now: keys)
+    }
 
     // ---------- clicks under a drawing ----------
     // Only while the sidekick has a drawing on a window (it says so): each click on another app is reported, with
@@ -979,6 +985,10 @@ final class Voice {
         let chord = down && !extra
         defer { prevChord = chord }
         if held.isEmpty { blocked = false }
+        if f == .maskCommand && !prevCmdOnly { heldAtCmd = keysDown() }
+        prevCmdOnly = f == .maskCommand
+        let cmdAlone = Self.cmdAlone(f, heldAtCmd: heldAtCmd, keys: f == .maskCommand ? keysDown() : [])
+        if cmdAlone != prevCmd { prevCmd = cmdAlone; buddy.setCmd(cmdAlone); emit(["type": "buddy", "state": "freeze", "on": cmdAlone]) }
 
         // Debounced release: true only once ⌃⌥ has been up for releaseDebounce.
         let released: Bool = {
@@ -1701,6 +1711,24 @@ if args.contains("--test-chord") {
     check("a key pressed after it still does", Voice.isShortcut(extra: false, heldAtArm: [0x00], now: [0x00, 0x01]))
     check("a held key let go isn't a key pressed", !Voice.isShortcut(extra: false, heldAtArm: [0x00], now: []))
     check("an extra ⇧ or ⌘ still counts with a key held", Voice.isShortcut(extra: true, heldAtArm: [0x00], now: [0x00]))
+    exit(bad == 0 ? 0 : 1)
+}
+// --test-freeze checks when ⌘ freezes the native sidekick and when it lets go; exits 1 on a failure.
+if args.contains("--test-freeze") {
+    var bad = 0
+    func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
+    check("⌘ alone freezes", Voice.cmdAlone(.maskCommand, heldAtCmd: [], keys: []))
+    check("⌘ with a key (⌘C) doesn't", !Voice.cmdAlone(.maskCommand, heldAtCmd: [], keys: [0x08]))
+    check("⌘⇧ doesn't", !Voice.cmdAlone([.maskCommand, .maskShift], heldAtCmd: [], keys: []))
+    check("the talk chord ⌃⌥ doesn't", !Voice.cmdAlone([.maskControl, .maskAlternate], heldAtCmd: [], keys: []))
+    check("nothing held doesn't", !Voice.cmdAlone([], heldAtCmd: [], keys: []))
+    // Regression: macOS read E as held (it wasn't) right when ⌘ went down, so ⌘ never counted as alone.
+    check("a key already reading down when ⌘ went down doesn't count", Voice.cmdAlone(.maskCommand, heldAtCmd: [0x0E], keys: [0x0E]))
+    check("a key pressed after ⌘ went down still does", !Voice.cmdAlone(.maskCommand, heldAtCmd: [0x0E], keys: [0x0E, 0x08]))
+    check("held: frozen wherever the cursor is", Buddy.freezeNext(false, cmd: true, over: false))
+    check("let go over the body: stays frozen", Buddy.freezeNext(true, cmd: false, over: true))
+    check("let go outside it: follows again", !Buddy.freezeNext(true, cmd: false, over: false))
+    check("following, passing over it doesn't freeze it", !Buddy.freezeNext(false, cmd: false, over: true))
     exit(bad == 0 ? 0 : 1)
 }
 // --test-spaces checks when a shown panel the window server isn't drawing is built again; exits 1 on a failure.

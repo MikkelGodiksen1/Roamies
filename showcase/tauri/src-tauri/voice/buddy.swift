@@ -24,6 +24,14 @@ final class Buddy: NSObject {
     private var link: AnyObject? // CADisplayLink (macOS 14+)
     private var timer: Timer?
     private var blinkID = 0
+    // ⌘ held alone: it stands still; let go, it stays until the cursor leaves its body (agent.js freezeNext).
+    private var cmd = false, frozen = false
+    static func freezeNext(_ frozen: Bool, cmd: Bool, over: Bool) -> Bool { cmd || (frozen && over) }
+    func setCmd(_ v: Bool) {
+        cmd = v
+        if v { frozen = true }
+        if on { run() }
+    }
 
     override init() {
         panel = Self.build()
@@ -94,6 +102,7 @@ final class Buddy: NSObject {
         CATransaction.commit()
         screen = nil
         on = true
+        frozen = cmd
         lastMouse = Self.mouse()
         place()
         panel.alphaValue = hidden ? 0 : 1
@@ -159,6 +168,9 @@ final class Buddy: NSObject {
         let now = CACurrentMediaTime(), dt = min(1.0 / 30.0, max(0, now - last))
         last = now
         let p = Self.mouse()
+        let over = p.x >= x - ax - 6 && p.x <= x - ax + w + 6 && p.y >= y - ay - 6 && p.y <= y - ay + h + 6
+        frozen = Self.freezeNext(frozen, cmd: cmd, over: over)
+        if frozen { vx = 0; vy = 0; lastMouse = p; return stop() }
         // Side stays put until that side runs out of screen; below the cursor unless that's off the bottom.
         if side > 0 && p.x + gx > r - room { side = -1 } else if side < 0 && p.x - gx < l + room { side = 1 }
         if !high && p.y + low > b - bot { high = true } else if high && p.y + low < b - bot - 40 { high = false }
