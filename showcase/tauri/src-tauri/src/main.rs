@@ -2019,10 +2019,17 @@ fn login_item(app: &AppHandle, set: Option<bool>) {
     to_sidecar(app, &json!({ "type": "login_item_status", "supported": supported, "on": on, "approval": approval }));
 }
 
+const SELF_UPDATE: bool = false;
+
 /// Checks the signed update feed (latest.json on the newest GitHub release). With `install`, downloads,
 /// verifies the signature, swaps the app in place and restarts. Progress goes to the sidecar as update_status.
 fn update(app: &AppHandle, install: bool) {
     use tauri_plugin_updater::UpdaterExt;
+    // godik.ai build: never updates itself from the feed (upstream's, signed with its key); updates come through
+    // sync-upstream.sh and a new build.
+    if !SELF_UPDATE {
+        return;
+    }
     let app = app.clone();
     // Linux: only an AppImage can swap itself in place. A copy from a .deb or .rpm is told about the new version
     // (page: true) and "install" opens the releases page instead.

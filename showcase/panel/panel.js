@@ -232,6 +232,7 @@
   let freshTimer = 0;
   function updateButton() {
     const u = state.update, b = $('head-update'), v = u.available;
+    if (u.off) { b.hidden = true; return; } // this build doesn't update itself
     const fresh = u.result?.ok && Date.now() - (u.result.at ?? 0) < FRESH;
     const [label, aria, kind, off] =
       u.done ? ['Done', `Roamies ${u.done} is installed. Restarting`, 'ghost', true]
