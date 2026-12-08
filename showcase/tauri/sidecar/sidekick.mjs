@@ -48,7 +48,7 @@ import { handoffNote } from './quote.mjs';
 import { DELEGATE_MODES, SUBAGENTS, activeCrew, crewText, delegateNote, findSubagent } from './subagents.mjs';
 import { JOB_KINDS, findModelByName, findModelMention, hybridOn, isChitchat, jobKinds, kindOfTool, parseSpec, pickHeavy, userDefault } from './route.mjs';
 import { becauseOf, createLimits, firstFree, isQuota, limitFrom, untilWords } from './limits.mjs';
-import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
+import { LOCAL_THINKING, SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
 import { menuItems } from './traymenu.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES, FISH_LONG_AFTERS, fishVoiceId } from './fish.mjs';
@@ -997,6 +997,7 @@ const CHAT_THINKING = process.env.ROAMIES_THINKING === 'off' ? null : process.en
 // How hard a model thinks: the effort set for its slot (the default, a heavy job, a backup), within what it supports.
 const levelsOf = (provider, model) => { try { return [...getSupportedThinkingLevels(provider, model)]; } catch { return []; } };
 function thinkingFor(slot, provider, model) {
+  if (provider === 'local') return LOCAL_THINKING;
   const m = getModel(model);
   if (!m?.supportsThinking) return undefined;
   const setting = config.efforts?.[slot] ?? '', supported = levelsOf(provider, model);

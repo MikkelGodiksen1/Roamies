@@ -18,3 +18,5 @@ export function resolveEffort(setting, supported, fallback = 'low') {
   const at = LADDER.indexOf(want);
   return supported.find((l) => LADDER.indexOf(l) >= at) ?? supported[supported.length - 1];
 }
+// Local models (Ollama, LM Studio) think unless the request says "none", which made a short "hej" take seconds.
+export const LOCAL_THINKING = 'none';
