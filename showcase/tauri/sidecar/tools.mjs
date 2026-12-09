@@ -23,7 +23,19 @@ const HOME = os.homedir();
 // Zod runs a list's length checks on text too ("expected string to have <=40 characters"): only on lists.
 const ARRAYS_ONLY = { when: (p) => Array.isArray(p.value) };
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
-const clip = (s, n) => (s.length > n ? s.slice(0, n) + `\n…(${s.length - n} more characters)` : s);
+// Over n characters: the start and the end (where errors and totals usually are), cut at line breaks, with a count of
+// the lines left out between them.
+export function clipOutput(s, n) {
+  if (s.length <= n) return s;
+  const headN = Math.floor(n * 0.6), tailN = n - headN;
+  let head = s.slice(0, headN), tail = s.slice(s.length - tailN);
+  const h = head.lastIndexOf('\n'); if (h > headN / 2) head = head.slice(0, h);
+  const t = tail.indexOf('\n'); if (t >= 0 && t < tailN / 2) tail = tail.slice(t + 1);
+  const gone = s.slice(head.length, s.length - tail.length);
+  const lines = gone.split('\n').length - (gone.startsWith('\n') ? 1 : 0) - (gone.endsWith('\n') ? 1 : 0);
+  return `${head}\n[${Math.max(1, lines)} lines truncated]\n${tail}`;
+}
+const clip = clipOutput;
 // windowsHide: no console window flashing up for each command or screenshot on Windows.
 // shell: false always: arguments go to the program as they are, never through a shell.
 // onLine: called with each line of stderr as it arrives (the hands helper's live progress).
