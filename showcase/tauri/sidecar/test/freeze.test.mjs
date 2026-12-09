@@ -16,9 +16,16 @@ assert.deepEqual(run([[true, true], [false, true], [false, false], [false, true]
 assert.deepEqual(run([[true, false], [false, false]]), [true, false], 'let go outside: follows again at once');
 assert.deepEqual(run([[false, true], [false, true]]), [false, false], 'without ⌘, passing over it never freezes it');
 
+// The write box open freezes it like ⌘ (cmd || bar): [⌘, box open, cursor over it].
+const runBar = (steps, on = false) => steps.map(([cmd, bar, over]) => (on = freezeNext(on, cmd || bar, over)));
+assert.deepEqual(runBar([[false, true, false], [false, true, false]]), [true, true], 'box open: frozen wherever the cursor is');
+assert.deepEqual(runBar([[true, true, false], [false, true, false], [false, true, false]]), [true, true, true], '⌘ let go with the box still open: still frozen');
+assert.deepEqual(runBar([[false, true, false], [false, false, false]]), [true, false], 'box closed, cursor away: follows again');
+
 // Wiring: frozen means standing still in place, never following, fleeing or starting the native follower; a pin wins.
 assert.match(agent, /if \(e\.state === 'freeze'\) \{ frz\.cmd = !!e\.on; return; \}/, 'the helper\'s ⌘ news sets it');
-assert.match(agent, /frz\.on = !pinSpot && !pen\.held && freezeNext\(frz\.on, frz\.cmd, overIt\);/, 'a pin or a drawing\'s pen is never overridden');
+assert.match(agent, /frz\.bar = !!R\.askBar\?\.isOpen;\n\s+frz\.on = !pinSpot && !pen\.held && freezeNext\(frz\.on, frz\.cmd \|\| frz\.bar, overIt\);/, 'a pin or a drawing\'s pen is never overridden; the write box counts as ⌘');
+assert.match(agent, /!pen\.held && !station\.moving && !frz\.bar\n/, 'the native follower (which only knows ⌘) lets go while the write box is open');
 assert.match(agent, /else if \(frz\.on && !held\) \{ fol\.on = false; m\.drive = holdDrive; station\.flee = 0; \}\n\s+else if \(!held && !pinSpot && station\.byCursor/, 'frozen comes before following');
 assert.match(agent, /const holdDrive = \(\) => \{ m\.vx = m\.vy = 0; m\.tx = m\.x; m\.ty = m\.y;/, 'held exactly where it is');
 assert.match(agent, /!station\.byCursor && !frz\.on\) \{/, 'no fleeing while frozen');

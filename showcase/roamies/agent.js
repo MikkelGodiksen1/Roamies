@@ -256,7 +256,7 @@
     const env0 = { mouse: {}, dt: 0 };
     // ⌘ held alone (the voice helper says): it stands still so the cursor can reach its bubble; let go, it stays until
     // the cursor has left the bubble and the body. cmd: ⌘ is down now. Never touches a pin.
-    const frz = { on: false, cmd: false };
+    const frz = { on: false, cmd: false, bar: false };
     const freezeNext = (on, cmd, over) => cmd || (on && over);
     const holdDrive = () => { m.vx = m.vy = 0; m.tx = m.x; m.ty = m.y; m.mode = 'rest'; m.rest = 1; };
     // From the tip to the body point: the cursor form's arrow tip sits up and left of it. The same offset in every form,
@@ -330,7 +330,7 @@
       const B = R.buddy;
       if (!B) return;
       if (B.onEvent !== onBuddy) B.onEvent = onBuddy;
-      const ok = B.available() && k.form === 'cursor' && k.presence === 'shown' && !!m.drive && !pen.held && !station.moving
+      const ok = B.available() && k.form === 'cursor' && k.presence === 'shown' && !!m.drive && !pen.held && !station.moving && !frz.bar
         && !!self.quiet?.() && !!k.calmBody?.();
       nat.ok = ok ? nat.ok + dt : 0;
       if (!ok) {
@@ -1292,7 +1292,9 @@
           }
           const fx = env.mouse?.x, fy = env.mouse?.y, fp = k.R * 0.5;
           const overIt = fx != null && (Math.hypot(fx - m.x, fy - m.y) < m.radius * 1.3 || (!!b && !b.closing && fx > b.x.x - fp && fx < b.x.x + b.w.x + fp && fy > b.y.x - fp && fy < b.y.x + b.h.x + fp));
-          frz.on = !pinSpot && !pen.held && freezeNext(frz.on, frz.cmd, overIt);
+          // The write box open counts as holding ⌘: it stands still while they type to it.
+          frz.bar = !!R.askBar?.isOpen;
+          frz.on = !pinSpot && !pen.held && freezeNext(frz.on, frz.cmd || frz.bar, overIt);
           // Popped up beside the cursor: it goes where the cursor goes (until it's dragged somewhere).
           if (pen.held) { fol.on = false; m.drive = held ? null : penDrive; station.flee = 0; }
           else if (frz.on && !held) { fol.on = false; m.drive = holdDrive; station.flee = 0; }
