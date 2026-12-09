@@ -3,13 +3,16 @@
 // so macOS attributes Screen Recording and Accessibility to Roamies.
 //
 //   roamies-hands windows                      visible windows, front to back
-//   roamies-hands capture <out.jpg> front|app:<name>|window:<id>|screen
+//   roamies-hands capture <out.jpg> front|app:<name>|window:<id>|screen   (screen = the display under the mouse)
 //   roamies-hands locate front|app:<name>|window:<id>   which window that is, without capturing (for the animation)
 //   roamies-hands select <out.png>             drag to choose an area (built-in macOS selection UI)
 //   roamies-hands ui front|app:<name>          the window's buttons, fields, etc. with ids
 //   roamies-hands act <json>                   {"app":"Brave","steps":[{"do":"focus","id":3},{"do":"type","text":"hi"}]}
 //   roamies-hands trusted [--prompt]           Accessibility permission status
 //   roamies-hands locate-control <target> <id>  where one control (from `ui`) is on screen, for pointing
+//   roamies-hands screens                      displays (Cocoa frames, [0] = primary) and the mouse (Cocoa point)
+//   roamies-hands ax_windows                   every app's standard, unminimised windows: pid, idx, title, rect (top-left points)
+//   roamies-hands ax_frames <json>             [{"pid","idx","title","rect":[x,y,w,h]}]: moves/resizes them, returns the read-back rects
 //   roamies-hands screencheck                  takes (and deletes) one test screenshot: {"seen": true|false}
 //   roamies-hands guide accessibility|screen [<Roamies.app>] [--preview]  drag-me-in panel under System Settings (until stdin closes)
 import AppKit
@@ -1569,6 +1572,60 @@ case "front":
     if !title.isEmpty { o["title"] = title }
     out(o)
 
+case "screens":
+    let m = NSEvent.mouseLocation
+    func r(_ f: CGRect) -> [Double] { [Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)] }
+    out(["ok": true, "mouse": [Double(m.x), Double(m.y)],
+         "screens": NSScreen.screens.enumerated().map { i, sc in ["id": i, "frame": r(sc.frame), "visible": r(sc.visibleFrame)] as [String: Any] }])
+
+// Standard windows of every visible regular app but Roamies, by accessibility (position/size in top-left global points).
+// idx is the window's place in the app's AXWindows list, so ax_frames can find it again.
+case "ax_windows":
+    guard AXIsProcessTrusted() else { fail("Roamies needs Accessibility permission to arrange windows.") }
+    var list: [[String: Any]] = []
+    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isHidden && !isRoamies(app.processIdentifier) {
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.5)
+        for (i, w) in (attr(ax, kAXWindowsAttribute) as? [AXUIElement] ?? []).enumerated() {
+            guard str(w, kAXSubroleAttribute) == "AXStandardWindow", (attr(w, kAXMinimizedAttribute) as? Bool) != true, let f = frame(w) else { continue }
+            list.append(["pid": Int(app.processIdentifier), "app": app.localizedName ?? "?", "idx": i, "title": str(w, kAXTitleAttribute) ?? "",
+                         "rect": [Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)]])
+        }
+    }
+    out(["ok": true, "windows": list])
+
+// Moves and resizes windows (size, position, size again: a window may not fit before it moves), then reads them back.
+case "ax_frames":
+    guard AXIsProcessTrusted() else { fail("Roamies needs Accessibility permission to arrange windows.") }
+    guard args.count >= 2, let data = args[1].data(using: .utf8),
+          let want = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { fail("usage: ax_frames <json>") }
+    func find(_ o: [String: Any]) -> AXUIElement? {
+        guard let pid = (o["pid"] as? NSNumber)?.int32Value, let idx = (o["idx"] as? NSNumber)?.intValue else { return nil }
+        let ax = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(ax, 0.5)
+        let all = attr(ax, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let title = o["title"] as? String ?? ""
+        if idx < all.count, (str(all[idx], kAXTitleAttribute) ?? "") == title { return all[idx] }
+        // The list moved under us: the same title, if only one window has it.
+        let same = all.filter { (str($0, kAXTitleAttribute) ?? "") == title }
+        return same.count == 1 ? same[0] : nil
+    }
+    let els = want.map { find($0) }
+    for (o, el) in zip(want, els) {
+        guard let el, let r = o["rect"] as? [NSNumber], r.count == 4 else { continue }
+        var pt = CGPoint(x: r[0].doubleValue, y: r[1].doubleValue), sz = CGSize(width: r[2].doubleValue, height: r[3].doubleValue)
+        let p = AXValueCreate(.cgPoint, &pt)!, z = AXValueCreate(.cgSize, &sz)!
+        AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, z)
+        AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, p)
+        AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, z)
+    }
+    Thread.sleep(forTimeInterval: 0.15)
+    out(["ok": true, "windows": zip(want, els).map { o, el -> [String: Any] in
+        var i: [String: Any] = ["pid": o["pid"] ?? 0, "idx": o["idx"] ?? 0, "title": o["title"] ?? ""]
+        if let el, let f = frame(el) { i["rect"] = [Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)] } else { i["missing"] = true }
+        return i
+    }])
+
 case "locate":
     guard args.count >= 2 else { fail("usage: locate <target>") }
     if args[1] == "screen" { out(["ok": true, "what": "screen"]) }
@@ -1602,12 +1659,20 @@ case "capture":
         return CGImageDestinationFinalize(dst) ? [img.width, img.height] : nil
     }
     if target == "screen" {
-        // The main display without Roamies on it (shared/shot.swift); older macOS: screencapture, Roamies and all.
-        let px = Shot.capture(nil, to: file, png: false, maxPx: maxPx)
-        if px == nil { guard run("/usr/sbin/screencapture", ["-x", "-t", "jpg", file]) == 0 else { fail("Screen capture failed. Roamies may need Screen Recording permission.") } }
+        // The display the mouse is on, without Roamies (shared/shot.swift); older macOS: screencapture -D, Roamies and all.
+        let mouse = CGEvent(source: nil)?.location ?? .zero
+        var hit = [CGDirectDisplayID](repeating: 0, count: 1), hits: UInt32 = 0
+        CGGetDisplaysWithPoint(mouse, 1, &hit, &hits)
+        let shown = hits > 0 ? hit[0] : CGMainDisplayID()
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
+        CGGetActiveDisplayList(16, &ids, &count)
+        let n = (ids.prefix(Int(count)).firstIndex(of: shown) ?? 0) + 1
         // Its bounds (points) let the caller map pixels back.
-        let d = CGDisplayBounds(CGMainDisplayID())
-        var o: [String: Any] = ["ok": true, "file": file, "what": "screen", "bounds": [Int(d.minX), Int(d.minY), Int(d.width), Int(d.height)]]
+        let d = CGDisplayBounds(shown)
+        let px = Shot.capture(d, to: file, png: false, maxPx: maxPx)
+        if px == nil { guard run("/usr/sbin/screencapture", ["-x", "-D\(n)", "-t", "jpg", file]) == 0 else { fail("Screen capture failed. Roamies may need Screen Recording permission.") } }
+        var o: [String: Any] = ["ok": true, "file": file, "what": "screen", "bounds": [Int(d.minX), Int(d.minY), Int(d.width), Int(d.height)],
+                                "display": n, "displays": Int(max(1, count))]
         if let px = px ?? shrink() { o["pixels"] = px }
         makeThumb()
         out(o)

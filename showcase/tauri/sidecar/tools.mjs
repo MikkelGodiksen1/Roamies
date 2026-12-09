@@ -12,6 +12,7 @@ import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, sho
 import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { CARDS, DrawArgs, drawModelSchema, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, readSecs, resolveTargets, unjson } from './draw.mjs';
 import { plain } from './intro.mjs';
+import { arrangeTool } from './arrange.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
 import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
@@ -436,7 +437,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // The model's way of pointing (pixels or a 0–1000 grid), read once per screenshot: the model can change between requests.
     const scale = pointScale();
     lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
-    const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : 'the whole screen';
+    const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : res.display ? `the display under the mouse (${res.display} of ${res.displays})` : 'the whole screen';
     const dims = lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
     return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}.` }, await imageBlock(file, 'image/jpeg')] };
   }
@@ -857,7 +858,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   const tools = [
     {
       name: 'take_screenshot',
-      description: "Look at the screen, only for what words can't show (images, layout, colours). target: 'front' (the window they're in: the default for 'this' or 'here'), an app name ('browser', 'Figma'; works behind other windows), 'window:<id>' from list_windows, or 'screen' (only when it must be everything).",
+      description: "Look at the screen, only for what words can't show (images, layout, colours). target: 'front' (the window they're in: the default for 'this' or 'here'), an app name ('browser', 'Figma'; works behind other windows), 'window:<id>' from list_windows, or 'screen' (the whole display the mouse is on; only when it must be everything).",
       parameters: z.object({ target: z.string().optional() }), execute: screenshot,
     },
     {
@@ -888,6 +889,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         parameters: z.object({}),
         execute: async () => formatWindows(await hands('windows')),
       },
+      ...(process.platform === 'darwin' ? [arrangeTool({ hands, allowActions, actionsOff })] : []),
       ...(process.platform === 'linux' ? [{
         name: 'window_control',
         description: "See and arrange the desktop the way the user would, no hyprctl needed (run_command refuses it): list every window grouped by workspace, focus a window or a direction, switch workspace, move a window to another workspace or a special one, open an app, close, float, pin, centre, resize, swap, pseudo-tile or fullscreen a window, bring it to the top, cycle windows, focus a monitor, move this workspace to a monitor, or read monitors, workspaces and Hyprland options (and set one with option + value). window: an id from list_windows or an app name. workspace: '1', '2', 'special:name'. name: a special workspace's name. monitor: e.g. 'eDP-1'. drag: from and to [x,y] in screen points. click/scroll: x, y. For a real held drag in a game or Electron app, use pointer_drag. option: key like 'general:gaps_in'.",
