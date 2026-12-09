@@ -23,10 +23,13 @@ key) receives:
 
 **Fish Audio** or **Google** (Gemini), whichever you pick as the voice, receives the text of each reply to speak it, only if spoken replies are on. It uses your own key for that service (for Gemini, the Gemini key you added for the AI is used unless you save a separate one for the voice).
 
-**Groq** (macOS, only for Danish speech) receives the recording of each take you speak in Danish, to turn it into
+**Groq** (macOS: Danish speech, and links you ask to transcribe) receives the recording of each take you speak in Danish, to turn it into
 text with its Whisper model. This happens when Danish is picked under Speak in, or when Speak in is Automatic and
 Danish is your Mac's first language, because Apple offers no Danish model that runs on your Mac. It uses your own
 Groq key, kept in your Keychain. Wake word listening and every other language are never sent to Groq.
+When you ask Roamies to transcribe a video or audio link ("transcribe this reel"), yt-dlp downloads only its audio
+to a temporary folder on your computer, and that audio is sent to Groq with the same key. The folder is deleted as soon
+as the answer is back; nothing from it is kept.
 
 **GitHub** is used to check for and download updates, and to download a skill when you ask Roamies to install one
 (the link you gave, or the page it found for it).
